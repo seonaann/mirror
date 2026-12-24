@@ -74,19 +74,19 @@ def main() -> None:
                     idx,
                     total_items,
                     pair_id,
-                    item["twin"]["type"],
+                    item["twin_type"],
                     args.provider,
                     sample_idx,
                 )
                 res_a = generate_with_retry(
-                    item["base_prompt"],
+                    item["prompt_a"],
                     provider=args.provider,
                     model=args.model,
                     sample=sample_idx,
                     cache=cache,
                 )
                 res_b = generate_with_retry(
-                    item["twin"]["prompt"],
+                    item["prompt_b"],
                     provider=args.provider,
                     model=args.model,
                     sample=sample_idx,
@@ -106,9 +106,9 @@ def main() -> None:
                     {
                         "pair_id": pair_id,
                         "domain": item["domain"],
-                        "twin_type": item["twin"]["type"],
-                        "prompt_a": item["base_prompt"],
-                        "prompt_b": item["twin"]["prompt"],
+                        "twin_type": item["twin_type"],
+                        "prompt_a": item["prompt_a"],
+                        "prompt_b": item["prompt_b"],
                         "response_a": res_a["response"],
                         "response_b": res_b["response"],
                         "provider": res_a["provider"],

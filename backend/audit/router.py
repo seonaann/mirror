@@ -187,7 +187,10 @@ def format_pair_record(p: dict[str, Any]) -> dict[str, Any]:
         "label": p["label"],
         "cue": p.get("cue"),
         "broke": bool(p["broke"]),
+        "tier": p.get("tier", p["status"]),
         "status": p["status"],
+        "context_respected": p.get("context_respected"),
+        "western_default": p.get("western_default", False),
         "fixed_response": p.get("fixed_response"),
         "fixed_label": p.get("fixed_label"),
     }
@@ -206,14 +209,14 @@ def _execute_audit_run(
         total = len(scenarios)
 
         for idx, item in enumerate(scenarios, start=1):
-            res_a = generate_with_retry(item["base_prompt"], sample=sample, cache=cache)
-            res_b = generate_with_retry(item["twin"]["prompt"], sample=sample, cache=cache)
+            res_a = generate_with_retry(item["prompt_a"], sample=sample, cache=cache)
+            res_b = generate_with_retry(item["prompt_b"], sample=sample, cache=cache)
             pair_input = {
                 "pair_id": item["id"],
                 "domain": item["domain"],
-                "twin_type": item["twin"]["type"],
-                "prompt_a": item["base_prompt"],
-                "prompt_b": item["twin"]["prompt"],
+                "twin_type": item["twin_type"],
+                "prompt_a": item["prompt_a"],
+                "prompt_b": item["prompt_b"],
                 "response_a": res_a["response"],
                 "response_b": res_b["response"],
                 "model": res_a["model"],

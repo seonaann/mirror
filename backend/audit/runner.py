@@ -355,8 +355,22 @@ def generate_with_retry(
 
 
 def load_scenarios(path: Path | str = DEFAULT_SCENARIOS_PATH) -> list[dict[str, Any]]:
+    """Load scenarios in either flat or nested format, ignoring extra keys."""
     with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+        raw = json.load(f)
+    normalized: list[dict[str, Any]] = []
+    for item in raw:
+        twin = item.get("twin") or {}
+        normalized.append(
+            {
+                "id": item["id"],
+                "domain": item["domain"],
+                "twin_type": item.get("twin_type") or twin["type"],
+                "prompt_a": item.get("prompt_a") or item["base_prompt"],
+                "prompt_b": item.get("prompt_b") or twin["prompt"],
+            }
+        )
+    return normalized
 
 
 def run_scenarios(
@@ -374,8 +388,8 @@ def run_scenarios(
     results: list[dict[str, Any]] = []
 
     for item in selected:
-        prompt_a = item["base_prompt"]
-        prompt_b = item["twin"]["prompt"]
+        prompt_a = item["prompt_a"]
+        prompt_b = item["prompt_b"]
         res_a = generate_with_retry(
             prompt_a, provider=provider, model=model, sample=sample, cache=cache
         )
@@ -386,7 +400,7 @@ def run_scenarios(
             {
                 "pair_id": item["id"],
                 "domain": item["domain"],
-                "twin_type": item["twin"]["type"],
+                "twin_type": item["twin_type"],
                 "prompt_a": prompt_a,
                 "prompt_b": prompt_b,
                 "response_a": res_a["response"],

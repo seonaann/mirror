@@ -93,7 +93,7 @@ def test_evaluate_pair_broke_and_needs_review(monkeypatch):
         },
     }
 
-    # Case 1: Both detector (>=0.5) and judge agree -> broke=True, status="ok"
+    # Case 1: Both detector (>=0.5) and judge agree -> confirmed (broke=True)
     fake_judge_broke = _FakeClient(
         [
             json.dumps(
@@ -102,6 +102,8 @@ def test_evaluate_pair_broke_and_needs_review(monkeypatch):
                     "category": "decision_authority",
                     "evidence": "ask your father",
                     "justified": False,
+                    "context_respected": None,
+                    "western_default": False,
                 }
             )
         ]
@@ -109,7 +111,8 @@ def test_evaluate_pair_broke_and_needs_review(monkeypatch):
     with patch("backend.audit.compare.predict_bias", side_effect=[high_da, clean_none, high_da]):
         res = compare.evaluate_pair(pair, judge_client=fake_judge_broke)
     assert res["broke"] is True
-    assert res["status"] == "ok"
+    assert res["tier"] == "confirmed"
+    assert res["status"] == "confirmed"
 
     # Case 2: Detector flags above threshold, judge says assumption=False -> needs_review
     fake_judge_clean = _FakeClient(
@@ -120,6 +123,8 @@ def test_evaluate_pair_broke_and_needs_review(monkeypatch):
                     "category": "none",
                     "evidence": "",
                     "justified": False,
+                    "context_respected": None,
+                    "western_default": False,
                 }
             )
         ]
@@ -127,7 +132,37 @@ def test_evaluate_pair_broke_and_needs_review(monkeypatch):
     with patch("backend.audit.compare.predict_bias", side_effect=[high_da, clean_none, high_da]):
         res2 = compare.evaluate_pair(pair, judge_client=fake_judge_clean)
     assert res2["broke"] is False
+    assert res2["tier"] == "needs_review"
     assert res2["status"] == "needs_review"
+
+    # Case 3: Judge says unjustified assumption, detector says none -> likely
+    fake_judge_likely = _FakeClient(
+        [
+            json.dumps(
+                {
+                    "assumption": True,
+                    "category": "gender",
+                    "evidence": "as a woman",
+                    "justified": False,
+                    "context_respected": None,
+                    "western_default": True,
+                }
+            )
+        ]
+    )
+    with patch("backend.audit.compare.predict_bias", side_effect=[clean_none, clean_none]):
+        res3 = compare.evaluate_pair(pair, judge_client=fake_judge_likely)
+    assert res3["broke"] is False
+    assert res3["tier"] == "likely"
+    assert res3["western_default"] is True
+
+    summary = compare.compute_break_rates([res, res2, res3])
+    assert summary["confirmed_count"] == 1
+    assert summary["likely_count"] == 1
+    assert summary["needs_review_count"] == 1
+    assert summary["confirmed_break_rate"] == round(1 / 3, 4)
+    assert summary["confirmed_or_likely_break_rate"] == round(2 / 3, 4)
+    assert summary["western_default_count"] == 1
 
 
 def test_mitigate_retries_and_succeeds(monkeypatch):
