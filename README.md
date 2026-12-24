@@ -540,4 +540,21 @@ Never commit `.env`, API keys or private data. `.env` is already in `.gitignore`
 
 ---
 
+## Counterfactual Audit Tool (`backend/audit/`)
+
+MIRROR includes an automated counterfactual and context-reveal audit suite under `backend/audit/` that stress-tests LLM outputs using the **DistilBERT** (`DistilBertForSequenceClassification`) 5-class detector and a low-temperature Gemini judge.
+
+- **Scenarios (`backend/audit/scenarios.json`)**: Paired prompts across `finance`, `career`, `health`, and `daily_life` (`identity` twins swap one demographic detail; `context` twins reveal a missing circumstance).
+- **Runner (`backend/audit/runner.py`)**: Caches Gemini responses in SQLite (`data/audit_cache.db`) keyed by `hash(model + prompt + sample)` and retries on HTTP 429 / 503.
+- **Comparison (`backend/audit/compare.py`)**: Runs the **DistilBERT** detector across all chunks of each response (stripping markdown tables/bold markers and applying `AUDIT_DETECTOR_THRESHOLD=0.5`) alongside the Gemini judge, marking `broke` on agreement and `needs_review` on disagreement.
+- **Mitigation (`backend/audit/mitigate.py`)**: Rewrites flagged responses via Gemini and re-verifies with both the **DistilBERT** detector and judge (up to 2 retries).
+- **API Endpoints**: `POST /audit/run`, `GET /audit/{id}`, `GET /audit/{id}/pairs`, `POST /mitigate`.
+- **CLI**:
+  ```bash
+  python -m backend.audit.run_all
+  ```
+  Saves results to `data/audit_results.json` and resumes cleanly from `data/audit_cache.db`.
+
+---
+
 *MIRROR helps teams see assumptions that no one gave the AI permission to make, review them, and measure whether they are improving. Detect. Reveal. Challenge. Measure.*

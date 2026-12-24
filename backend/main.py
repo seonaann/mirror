@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from google import genai
 
+from backend.audit.router import router as audit_router
 from backend.drift import calculate_drift, get_model
 from backend.inference import predict_bias
 
@@ -27,6 +28,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.include_router(audit_router)
 
 
 class AnalyzeRequest(BaseModel):

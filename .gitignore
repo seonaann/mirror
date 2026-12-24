@@ -40,3 +40,6 @@ __pycache__/
 *.pyc
 .DS_Store
 .env
+
+# Audit SQLite cache (keep data/audit_results.json committable)
+data/audit_cache.db
