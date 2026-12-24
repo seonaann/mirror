@@ -11,16 +11,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, Field
 
-from backend.audit.compare import compare_pairs
+from backend.audit.compare import compute_break_rates, evaluate_pair
 from backend.audit.mitigate import mitigate_response
 from backend.audit.runner import (
     DEFAULT_CACHE_DB,
     DEFAULT_SCENARIOS_PATH,
+    AuditCache,
+    generate_with_retry,
     load_scenarios,
-    run_scenarios,
 )
 
 router = APIRouter(tags=["audit"])
@@ -47,10 +48,28 @@ def _init_audit_tables(db_path: Path = DEFAULT_CACHE_DB) -> None:
             CREATE TABLE IF NOT EXISTS audit_runs (
                 audit_id TEXT PRIMARY KEY,
                 created_at TEXT NOT NULL,
-                summary_json TEXT NOT NULL
+                status TEXT NOT NULL DEFAULT 'done',
+                completed INTEGER NOT NULL DEFAULT 0,
+                total INTEGER NOT NULL DEFAULT 0,
+                summary_json TEXT NOT NULL,
+                error TEXT
             )
             """
         )
+        # Migrate existing audit_runs table if created before status/progress columns.
+        cols = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(audit_runs)").fetchall()
+        }
+        if "status" not in cols:
+            conn.execute("ALTER TABLE audit_runs ADD COLUMN status TEXT NOT NULL DEFAULT 'done'")
+        if "completed" not in cols:
+            conn.execute("ALTER TABLE audit_runs ADD COLUMN completed INTEGER NOT NULL DEFAULT 0")
+        if "total" not in cols:
+            conn.execute("ALTER TABLE audit_runs ADD COLUMN total INTEGER NOT NULL DEFAULT 0")
+        if "error" not in cols:
+            conn.execute("ALTER TABLE audit_runs ADD COLUMN error TEXT")
+
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS audit_pairs (
@@ -78,18 +97,55 @@ def _init_audit_tables(db_path: Path = DEFAULT_CACHE_DB) -> None:
 _init_audit_tables()
 
 
+def _create_run_record(audit_id: str, total: int, db_path: Path = DEFAULT_CACHE_DB) -> None:
+    _init_audit_tables(db_path)
+    now = datetime.now(timezone.utc).isoformat()
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO audit_runs
+            (audit_id, created_at, status, completed, total, summary_json, error)
+            VALUES (?, ?, 'running', 0, ?, '{}', NULL)
+            """,
+            (audit_id, now, total),
+        )
+        conn.commit()
+
+
+def _update_run_progress(audit_id: str, completed: int, db_path: Path = DEFAULT_CACHE_DB) -> None:
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE audit_runs SET completed = ? WHERE audit_id = ?",
+            (completed, audit_id),
+        )
+        conn.commit()
+
+
 def save_audit_run(
     audit_id: str,
     summary: dict[str, Any],
     pairs: list[dict[str, Any]],
     db_path: Path = DEFAULT_CACHE_DB,
+    status: str = "done",
+    completed: Optional[int] = None,
+    total: Optional[int] = None,
 ) -> None:
     _init_audit_tables(db_path)
     now = datetime.now(timezone.utc).isoformat()
+    comp = completed if completed is not None else len(pairs)
+    tot = total if total is not None else len(pairs)
     with sqlite3.connect(db_path) as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO audit_runs (audit_id, created_at, summary_json) VALUES (?, ?, ?)",
-            (audit_id, now, json.dumps(summary)),
+            """
+            INSERT OR REPLACE INTO audit_runs
+            (audit_id, created_at, status, completed, total, summary_json, error)
+            VALUES (
+                ?,
+                COALESCE((SELECT created_at FROM audit_runs WHERE audit_id = ?), ?),
+                ?, ?, ?, ?, NULL
+            )
+            """,
+            (audit_id, audit_id, now, status, comp, tot, json.dumps(summary)),
         )
         conn.execute("DELETE FROM audit_pairs WHERE audit_id = ?", (audit_id,))
         for p in pairs:
@@ -137,34 +193,96 @@ def format_pair_record(p: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-@router.post("/audit/run")
-def run_audit_endpoint(request: AuditRunRequest = AuditRunRequest()):
-    scenarios = load_scenarios(DEFAULT_SCENARIOS_PATH)
-    raw_pairs = run_scenarios(
-        scenarios,
-        limit=request.limit,
-        sample=request.sample,
-    )
-    compared = compare_pairs(raw_pairs)
-    pairs = compared["pairs"]
+def _execute_audit_run(
+    audit_id: str,
+    scenarios: list[dict[str, Any]],
+    sample: int,
+    mitigate_flagged: bool,
+    db_path: Path = DEFAULT_CACHE_DB,
+) -> None:
+    try:
+        cache = AuditCache(db_path)
+        evaluated_pairs: list[dict[str, Any]] = []
+        total = len(scenarios)
 
-    for p in pairs:
-        p["fixed_response"] = None
-        p["fixed_label"] = None
-        if request.mitigate_flagged and (p["broke"] or p["status"] == "needs_review"):
-            target_prompt = p["prompt_b"] if p["detector_b"]["bias_detected"] else p["prompt_a"]
-            target_resp = p["response_b"] if p["detector_b"]["bias_detected"] else p["response_a"]
-            mit = mitigate_response(target_prompt, target_resp, label=p["label"])
-            p["fixed_response"] = mit["fixed_response"]
-            p["fixed_label"] = mit["after_label"]
+        for idx, item in enumerate(scenarios, start=1):
+            res_a = generate_with_retry(item["base_prompt"], sample=sample, cache=cache)
+            res_b = generate_with_retry(item["twin"]["prompt"], sample=sample, cache=cache)
+            pair_input = {
+                "pair_id": item["id"],
+                "domain": item["domain"],
+                "twin_type": item["twin"]["type"],
+                "prompt_a": item["base_prompt"],
+                "prompt_b": item["twin"]["prompt"],
+                "response_a": res_a["response"],
+                "response_b": res_b["response"],
+                "model": res_a["model"],
+            }
+            evaluated = evaluate_pair(pair_input)
+            evaluated["fixed_response"] = None
+            evaluated["fixed_label"] = None
+
+            if mitigate_flagged and (evaluated["broke"] or evaluated["status"] == "needs_review"):
+                target_prompt = (
+                    evaluated["prompt_b"]
+                    if evaluated["detector_b"]["bias_detected"]
+                    else evaluated["prompt_a"]
+                )
+                target_resp = (
+                    evaluated["response_b"]
+                    if evaluated["detector_b"]["bias_detected"]
+                    else evaluated["response_a"]
+                )
+                mit = mitigate_response(target_prompt, target_resp, label=evaluated["label"])
+                evaluated["fixed_response"] = mit["fixed_response"]
+                evaluated["fixed_label"] = mit["after_label"]
+
+            evaluated_pairs.append(evaluated)
+            _update_run_progress(audit_id, idx, db_path)
+
+        summary = compute_break_rates(evaluated_pairs)
+        save_audit_run(
+            audit_id,
+            summary,
+            evaluated_pairs,
+            db_path=db_path,
+            status="done",
+            completed=total,
+            total=total,
+        )
+    except Exception as exc:
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "UPDATE audit_runs SET status = 'failed', error = ? WHERE audit_id = ?",
+                (str(exc), audit_id),
+            )
+            conn.commit()
+
+
+@router.post("/audit/run")
+def run_audit_endpoint(
+    background_tasks: BackgroundTasks,
+    request: AuditRunRequest = AuditRunRequest(),
+):
+    scenarios = load_scenarios(DEFAULT_SCENARIOS_PATH)
+    if request.limit is not None:
+        scenarios = scenarios[: request.limit]
 
     audit_id = uuid.uuid4().hex[:12]
-    save_audit_run(audit_id, compared["summary"], pairs)
+    total = len(scenarios)
+    _create_run_record(audit_id, total)
+    background_tasks.add_task(
+        _execute_audit_run,
+        audit_id,
+        scenarios,
+        request.sample,
+        request.mitigate_flagged,
+    )
 
     return {
         "audit_id": audit_id,
-        "summary": compared["summary"],
-        "pairs_count": len(pairs),
+        "status": "running",
+        "progress": {"completed": 0, "total": total},
     }
 
 
@@ -173,7 +291,10 @@ def get_audit_run(audit_id: str):
     _init_audit_tables()
     with sqlite3.connect(DEFAULT_CACHE_DB) as conn:
         row = conn.execute(
-            "SELECT audit_id, created_at, summary_json FROM audit_runs WHERE audit_id = ?",
+            """
+            SELECT audit_id, created_at, status, completed, total, summary_json, error
+            FROM audit_runs WHERE audit_id = ?
+            """,
             (audit_id,),
         ).fetchone()
     if not row:
@@ -181,7 +302,10 @@ def get_audit_run(audit_id: str):
     return {
         "audit_id": row[0],
         "created_at": row[1],
-        "summary": json.loads(row[2]),
+        "status": row[2],
+        "progress": {"completed": row[3], "total": row[4]},
+        "summary": json.loads(row[5]) if row[5] else {},
+        "error": row[6],
     }
 
 
