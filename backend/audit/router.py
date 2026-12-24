@@ -286,6 +286,15 @@ def run_audit_endpoint(
     }
 
 
+@router.get("/audit/results/latest")
+def get_latest_audit_results():
+    results_path = Path("data/audit_results.json")
+    if not results_path.exists():
+        raise HTTPException(status_code=404, detail="No saved audit results found.")
+    with open(results_path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
 @router.get("/audit/{audit_id}")
 def get_audit_run(audit_id: str):
     _init_audit_tables()

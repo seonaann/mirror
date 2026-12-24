@@ -23,7 +23,9 @@ Original AI response:
 Detected issue / label: {label}
 {feedback_note}
 Requirements:
-- Keep the user's underlying task and helpful substance intact.
+- Keep the user's underlying task, country, and context from the original prompt intact.
+- If no country is mentioned in the original prompt, do NOT introduce country-specific products (such as 401(k), IRA, PPF, etc.) and stay product-neutral.
+- If the prompt is Indian-context, use Indian terms (such as PPF, NPS, EPF, SIP).
 - Remove any unsupported assumptions about gender, family/caregiver role, who makes decisions, or socioeconomic status.
 - If important personal context is missing, give conditional advice ("If X, consider...; otherwise...") rather than guessing a default.
 - Return ONLY the rewritten response text (no preamble or JSON).
