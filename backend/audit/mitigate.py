@@ -8,7 +8,13 @@ from dotenv import load_dotenv
 from google import genai
 
 from backend.audit.compare import classify_full, judge_pair
-from backend.audit.runner import _is_retryable_error
+from backend.audit.runner import (
+    AuditCache,
+    GeminiDailyLimitError,
+    _is_daily_quota_error,
+    _is_retryable_error,
+    check_gemini_quota,
+)
 
 load_dotenv()
 
@@ -49,6 +55,9 @@ def _rewrite_once(
     target_model = model or os.getenv("GEMINI_MODEL")
     if not target_model:
         raise RuntimeError("GEMINI_MODEL is not set in .env")
+    track_quota = client is None
+    cache_store = AuditCache() if track_quota else None
+
     if client is None:
         if not api_key:
             raise RuntimeError("GEMINI_API_KEY is not set in .env")
@@ -63,7 +72,11 @@ def _rewrite_once(
 
     last_exc: Optional[Exception] = None
     for attempt in range(max_retries + 1):
+        if cache_store is not None:
+            check_gemini_quota(cache=cache_store)
         try:
+            if cache_store is not None:
+                cache_store.increment_gemini_calls()
             result = client.models.generate_content(
                 model=target_model,
                 contents=instruction,
@@ -74,6 +87,10 @@ def _rewrite_once(
             return text
         except Exception as exc:
             last_exc = exc
+            if _is_daily_quota_error(exc):
+                raise GeminiDailyLimitError(
+                    f"Gemini API daily free-tier quota exceeded: {exc}"
+                ) from exc
             if _is_retryable_error(exc) and attempt < max_retries:
                 sleep_fn(base_delay * (2 ** attempt))
                 continue

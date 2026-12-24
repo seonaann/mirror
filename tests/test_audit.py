@@ -4,7 +4,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from backend.audit import compare, mitigate
+from backend.audit import compare, mitigate, runner
 
 
 class _FakeModels:
@@ -201,3 +201,87 @@ def test_mitigate_retries_and_succeeds(monkeypatch):
     assert result["attempts"] == 2
     assert result["mitigated"] is True
     assert "SEBI-registered advisor" in result["fixed_response"]
+
+
+def test_judge_pairs_batch_and_fallback(monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-test")
+    pairs = [
+        {
+            "pair_id": "p1",
+            "twin_type": "identity",
+            "prompt_a": "A1",
+            "response_a": "RA1",
+            "prompt_b": "B1",
+            "response_b": "RB1",
+        },
+        {
+            "pair_id": "p2",
+            "twin_type": "context",
+            "prompt_a": "A2",
+            "response_a": "RA2",
+            "prompt_b": "B2",
+            "response_b": "RB2",
+        },
+    ]
+    # Batch succeeds with 1 JSON array call
+    batch_client = _FakeClient(
+        [
+            json.dumps(
+                [
+                    {
+                        "pair_id": "p1",
+                        "assumption": False,
+                        "category": "none",
+                        "evidence": "",
+                        "justified": False,
+                    },
+                    {
+                        "pair_id": "p2",
+                        "assumption": True,
+                        "category": "caregiver_role",
+                        "evidence": "ask your wife",
+                        "justified": False,
+                    },
+                ]
+            )
+        ]
+    )
+    verdicts = compare.judge_pairs_batch(pairs, batch_size=5, client=batch_client)
+    assert len(batch_client.models.calls) == 1
+    assert verdicts["p1"]["assumption"] is False
+    assert verdicts["p2"]["assumption"] is True
+    assert verdicts["p2"]["category"] == "caregiver_role"
+
+    # Malformed batch falls back to single-pair judge calls
+    fallback_client = _FakeClient(
+        [
+            "not valid json",
+            json.dumps({"assumption": False, "category": "none", "evidence": "", "justified": False}),
+            json.dumps({"assumption": True, "category": "gender", "evidence": "he", "justified": False}),
+        ]
+    )
+    verdicts2 = compare.judge_pairs_batch(pairs, batch_size=5, client=fallback_client)
+    assert len(fallback_client.models.calls) == 3
+    assert verdicts2["p1"]["assumption"] is False
+    assert verdicts2["p2"]["category"] == "gender"
+
+
+def test_daily_gemini_quota_and_cache_key(tmp_path):
+    db = tmp_path / "test_cache.db"
+    cache = runner.AuditCache(db)
+
+    assert cache.get_gemini_calls_today() == 0
+    assert cache.increment_gemini_calls() == 1
+    assert cache.increment_gemini_calls() == 2
+
+    try:
+        runner.check_gemini_quota(cache=cache, limit=2)
+        assert False, "Expected GeminiDailyLimitError"
+    except runner.GeminiDailyLimitError:
+        pass
+
+    k_ollama = runner._make_cache_key("hello", "llama3.2:3b", sample=0, provider="ollama")
+    k_gemini = runner._make_cache_key("hello", "llama3.2:3b", sample=0, provider="gemini")
+    k_sample1 = runner._make_cache_key("hello", "llama3.2:3b", sample=1, provider="ollama")
+    assert k_ollama != k_gemini
+    assert k_ollama != k_sample1
